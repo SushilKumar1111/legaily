@@ -3,8 +3,9 @@ import html2pdf from "html2pdf.js";
 import axios from "axios";
 import "./App.css";
 import { processFile, translateFile, askSummaryQuestion } from "./api";
+import { API } from "../../../config/api";
 
-const DIARY_API_URL = "http://localhost:5001/api/diary";
+const DIARY_API_URL = API.diary;
 
 /** Turn plain API text into styled blocks: **bold**, lists, dividers. */
 function parseInlineBold(text) {
@@ -62,6 +63,12 @@ function renderFormattedOutput(text) {
   });
 }
 
+const QA_WELCOME = {
+  role: "assistant",
+  content:
+    "Summarize done. Ask anything about this PDF — any line, party, section, or term.",
+};
+
 const DocAIPage = () => {
   const [file, setFile] = useState(null);
   const [fileUrl, setFileUrl] = useState(null);
@@ -116,7 +123,7 @@ const DocAIPage = () => {
       setFileUrl(url);
       setResult("");
       setFullText("");
-      setQaHistory([{role: 'assistant', content: 'Hello! I am ready to answer any questions you have about this document.'}]);
+      setQaHistory([]);
     }
   };
 
@@ -128,7 +135,7 @@ const DocAIPage = () => {
       return alert("Select a target language");
     }
     setLoading(true);
-    setQaHistory([{role: 'assistant', content: 'Hello! I am ready to answer any questions you have about this document.'}]);
+    setQaHistory([]);
     try {
       const data =
         action === "translate"
@@ -137,6 +144,9 @@ const DocAIPage = () => {
 
       setResult(data.result || "No result returned.");
       setFullText(data.full_text || "");
+      if (action === "summarize") {
+        setQaHistory([QA_WELCOME]);
+      }
     } catch (error) {
       console.error("Processing error:", error);
       setResult("An error occurred while processing.");
@@ -151,18 +161,39 @@ const DocAIPage = () => {
 
     const question = currentQuestion.trim();
     setCurrentQuestion("");
-    const updatedHistory = [...qaHistory, { role: "user", content: question }];
-    setQaHistory(updatedHistory);
+    setQaHistory((prev) => [...prev, { role: "user", content: question }]);
     setAsking(true);
 
     try {
-      // Use fullText if available, otherwise fallback to result (summary)
-      const context = fullText || result;
-      const data = await askSummaryQuestion(context, question, qaHistory);
-      setQaHistory((prev) => [...prev, { role: "assistant", content: data.reply || "No response." }]);
+      if (!fullText) {
+        setQaHistory((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            content:
+              "PDF text missing — click Get Answer / Summarize again on this file, then ask.",
+          },
+        ]);
+        setAsking(false);
+        return;
+      }
+
+      const data = await askSummaryQuestion({
+        question,
+        fullText,
+        summaryText: result,
+        history: qaHistory.slice(-4),
+      });
+      setQaHistory((prev) => [
+        ...prev,
+        { role: "assistant", content: data.reply || "No response." },
+      ]);
     } catch (error) {
       console.error("Q&A error:", error);
-      setQaHistory((prev) => [...prev, { role: "assistant", content: "Error fetching answer." }]);
+      setQaHistory((prev) => [
+        ...prev,
+        { role: "assistant", content: "Error fetching answer." },
+      ]);
     } finally {
       setAsking(false);
     }
@@ -255,7 +286,10 @@ const DocAIPage = () => {
             <button
               key={opt}
               className={action === opt ? "active" : ""}
-              onClick={() => setAction(opt)}
+              onClick={() => {
+                setAction(opt);
+                if (opt === "translate") setQaHistory([]);
+              }}
             >
               {opt.charAt(0).toUpperCase() + opt.slice(1)}
             </button>
@@ -394,9 +428,14 @@ const DocAIPage = () => {
         </div>
       </div>
 
-      {action === "summarize" && result && (
+      {action === "summarize" && result && (fullText || result) && (
         <div className="docai-qa-section">
-          <div className="docai-qa-title">Ask Questions about this Document</div>
+          <div className="docai-qa-title">
+            Ask Questions about this Document
+          </div>
+          <p className="docai-qa-hint">
+            Ask anything about this PDF — facts, parties, dates, arguments, any line or topic. Answers use the full document text and summary.
+          </p>
           <div className="docai-qa-history">
             {qaHistory.map((msg, idx) => (
               <div key={idx} className={`docai-qa-message ${msg.role}`}>
@@ -417,7 +456,7 @@ const DocAIPage = () => {
             <input
               type="text"
               className="docai-qa-input"
-              placeholder="Ask a question..."
+              placeholder="Ask anything about this document..."
               value={currentQuestion}
               onChange={(e) => setCurrentQuestion(e.target.value)}
               disabled={asking}

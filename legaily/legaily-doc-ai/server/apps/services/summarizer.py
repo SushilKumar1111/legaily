@@ -2,6 +2,8 @@ import cohere
 import os
 import re
 
+from apps.config.settings import get_settings
+
 # Keywords that indicate a legal case/judgment document
 _LEGAL_CASE_INDICATORS = [
     "petitioner", "respondent", "bench", "judgment", "supreme court",
@@ -41,7 +43,7 @@ def _looks_like_legal_case(text: str) -> bool:
 
 def _build_legal_contract_prompt(text: str) -> str:
     """Structured prompt for summarizing legal contracts/agreements for lawyers and judges."""
-    max_chars = int(os.getenv("SUMMARY_MAX_CHARS", "12000"))
+    max_chars = get_settings().summary_max_chars
     if len(text) > max_chars:
         text = text[:max_chars] + "\n\n[... text truncated ...]"
 
@@ -71,7 +73,7 @@ Document:
 def _build_legal_case_prompt(text: str) -> str:
     """Structured prompt for summarizing legal cases with key case elements."""
     # Truncate very long inputs but keep key metadata at the start
-    max_chars = int(os.getenv("SUMMARY_MAX_CHARS", "12000"))
+    max_chars = get_settings().summary_max_chars
     if len(text) > max_chars:
         text = text[:max_chars] + "\n\n[... text truncated ...]"
 
@@ -108,7 +110,7 @@ def summarize_text(text):
         return "No text content to summarize."
 
     try:
-        cohere_api_key = os.getenv("COHERE_API_KEY")
+        cohere_api_key = get_settings().cohere_api_key
         if not cohere_api_key:
             return summarize_with_transformers(text)
 
@@ -130,7 +132,7 @@ def summarize_text(text):
                 length_instruction = "in a concise paragraph (key points only)"
             message = _build_generic_prompt(text, length_instruction)
 
-        model = os.getenv("COHERE_CHAT_MODEL", "command-a-03-2025")
+        model = get_settings().cohere_chat_model
         response = co.chat(
             model=model,
             messages=[{"role": "user", "content": message}],
@@ -228,7 +230,7 @@ def summarize_with_transformers(text: str) -> str:
                 model=os.getenv("HF_SUMMARY_MODEL", "sshleifer/distilbart-cnn-12-6"),
             )
 
-        max_chars = int(os.getenv("SUMMARY_MAX_CHARS", "12000"))
+        max_chars = get_settings().summary_max_chars
         clipped = text.strip()
         if len(clipped) > max_chars:
             clipped = clipped[:max_chars]

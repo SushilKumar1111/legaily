@@ -25,6 +25,8 @@ node_modules/
 ipc_index/
 ipc_index_sample/
 legal_statutes_index/
+legaily-doc-ai/server/logs/
+legaily-doc-ai/server/uploads/
 
 # Test reports
 *.json

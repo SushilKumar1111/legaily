@@ -3,7 +3,8 @@ Targeted re-test for the 7 queries that WARN/ERRORed in the 50-section run.
 """
 import requests, re, time
 
-API = "http://localhost:8000/api/chat/"
+import os
+API = os.getenv("DOC_AI_TEST_URL", "http://localhost:8000/api/chat/")
 
 TESTS = [
     ("ipc 299",  "299",  "culpable",   False),

@@ -2,7 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 
-const DIARY_API_URL = "http://localhost:5001/api/diary";
+import { API } from "../config/api";
+
+const DIARY_API_URL = API.diary;
 
 const getStatusColor = (dateString, timeString, ampm) => {
   const hearingDate = new Date(dateString);

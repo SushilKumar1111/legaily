@@ -3,8 +3,10 @@ import html2pdf from 'html2pdf.js';
 import axios from 'axios';
 import './DraftPage.css';
 
-const AI_BACKEND_URL = "http://localhost:8000";
-const DIARY_API_URL = "http://localhost:5001/api/diary";
+import { API, DOC_AI_URL } from "../config/api";
+
+const AI_BACKEND_URL = DOC_AI_URL;
+const DIARY_API_URL = API.diary;
 
 const templates = [
   'Bail Application',

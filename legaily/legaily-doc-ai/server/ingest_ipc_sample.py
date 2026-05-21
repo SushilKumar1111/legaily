@@ -1,38 +1,41 @@
-import os
+import sys
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
 from langchain_community.document_loaders import TextLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_community.vectorstores import FAISS
 
-# Paths
-IPC_FILE_PATH = "../../BharatLAW/data/ipc_law.txt"
-INDEX_PATH = "ipc_index_sample"
+from apps.config.settings import get_settings
+from apps.services import rag_engine
+
 
 def ingest():
-    print(f"Loading data from {IPC_FILE_PATH}...")
-    with open(IPC_FILE_PATH, 'r') as f:
-        content = "".join([next(f) for _ in range(2000)]) # Take first 2000 lines
+    settings = get_settings()
+    ipc_file = settings.ipc_law_file
+    index_dir = settings.ipc_sample_index_dir
+    sample_txt = settings.server_root / "ipc_sample.txt"
 
-    with open("ipc_sample.txt", 'w') as f:
+    print(f"Loading sample from {ipc_file}...")
+    with open(ipc_file, "r", encoding="utf-8") as f:
+        content = "".join([next(f) for _ in range(2000)])
+
+    with open(sample_txt, "w", encoding="utf-8") as f:
         f.write(content)
 
-    loader = TextLoader("ipc_sample.txt")
+    loader = TextLoader(str(sample_txt), encoding="utf-8")
     documents = loader.load()
 
-    print("Splitting text into chunks...")
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
-    docs = text_splitter.split_documents(documents)
+    splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
+    docs = splitter.split_documents(documents)
     print(f"Split into {len(docs)} chunks.")
 
-    print("Initializing embeddings (law-ai/InLegalBERT)...")
-    embeddings = HuggingFaceEmbeddings(model_name="law-ai/InLegalBERT")
+    vectorstore = rag_engine.build_faiss_from_documents(docs, settings)
+    rag_engine.save_faiss_index(vectorstore, index_dir)
+    print(f"Saved index to {index_dir}")
 
-    print("Creating FAISS index...")
-    vectorstore = FAISS.from_documents(docs, embeddings)
-
-    print(f"Saving index to {INDEX_PATH}...")
-    vectorstore.save_local(INDEX_PATH)
-    print("Ingestion complete.")
 
 if __name__ == "__main__":
     ingest()

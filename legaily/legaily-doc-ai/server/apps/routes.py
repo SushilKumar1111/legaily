@@ -19,8 +19,9 @@ class ChatRequest(BaseModel):
     mode: str = "detailed"
 
 class QASummaryRequest(BaseModel):
-    summary_text: str
     question: str
+    summary_text: str = ""
+    full_text: str = ""
     history: list[dict] | None = None
 
 class DraftRequest(BaseModel):
@@ -33,7 +34,12 @@ class DraftRequest(BaseModel):
 async def qa_summary_endpoint(body: QASummaryRequest):
     """Answers a question based on a provided summary using RAG."""
     try:
-        reply = qa_over_summary(body.summary_text, body.question, body.history)
+        reply = qa_over_summary(
+            body.summary_text,
+            body.question,
+            body.history,
+            full_text=body.full_text,
+        )
         return {"reply": reply}
     except Exception as e:
         return JSONResponse(status_code=500, content={"message": str(e)})
@@ -46,12 +52,27 @@ def _safe_str(s) -> str:
 
 @router.post("/chat/")
 async def chat_endpoint(body: ChatRequest):
-    """Legal AI Assistant: reply using SLRE or Cohere Chat API."""
+    """Legal AI Assistant: fast SLRE for statute queries; simple chat otherwise."""
     import traceback as _tb
     import logging as _log
+    import re as _re
+    from apps.services.slre import _extract_section_query
+
     _logger = _log.getLogger(__name__)
+    msg = (body.message or "").strip()
+    section_number, code_hint = _extract_section_query(msg)
+    use_slre = bool(
+        section_number
+        or _re.search(r"\b(ipc|bns|bnss|bsa|section|sec\.?)\b", msg, _re.I)
+        or _re.search(r"\b(murder|theft|bail|fir|rape|cheat|fraud|assault)\b", msg, _re.I)
+    )
+
+    if not use_slre:
+        reply = legal_chat(msg, body.history)
+        return JSONResponse(content={"reply": _safe_str(reply), "type": "raw"})
+
     try:
-        result = get_structured_response(body.message, body.mode)
+        result = get_structured_response(msg, body.mode, fast=True)
 
         if not isinstance(result, dict):
             raise ValueError(f"Unexpected SLRE result type: {type(result)}")
@@ -94,7 +115,8 @@ async def google_translate_file(
     target_language: str = Form(...)
 ):
     try:
-        api_key = os.getenv("GOOGLE_API_KEY")
+        from apps.config.settings import get_settings
+        api_key = get_settings().google_api_key
         print("Google API Key:", api_key)
         text = await extract_text(file)
 

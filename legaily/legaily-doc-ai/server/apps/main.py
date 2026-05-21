@@ -1,3 +1,10 @@
+import sys
+from pathlib import Path
+
+_server_root = Path(__file__).resolve().parent.parent
+if str(_server_root) not in sys.path:
+    sys.path.insert(0, str(_server_root))
+
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -5,8 +12,8 @@ from dotenv import load_dotenv
 import logging
 import os
 
-# Load environment variables
-load_dotenv()
+# Load environment variables from server/.env
+load_dotenv(_server_root / ".env")
 
 logger = logging.getLogger(__name__)
 
@@ -36,10 +43,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# ✅ CORS setup
+from apps.config.settings import get_settings
+
+_cfg = get_settings()
+_cors = _cfg.cors_origins if _cfg.cors_origins != ["*"] else ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -55,4 +65,5 @@ app.include_router(router, prefix="/api")
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("apps.main:app", host="0.0.0.0", port=int(os.getenv("PORT", 8000)), reload=True)
+    _s = get_settings()
+    uvicorn.run("apps.main:app", host=_s.host, port=_s.port, reload=True)

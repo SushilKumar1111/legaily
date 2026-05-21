@@ -8,7 +8,8 @@ evaluate each response for:
 """
 import requests, re, time, json, sys
 
-API = "http://localhost:8000/api/chat/"
+import os
+API = os.getenv("DOC_AI_TEST_URL", "http://localhost:8000/api/chat/")
 
 # (section_query, expected_section_number, expected_section_name_fragment)
 TESTS = [

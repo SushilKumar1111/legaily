@@ -9,3 +9,8 @@ python-dotenv
 torch
 transformers
 rank_bm25
+faiss-cpu
+langchain-community
+langchain-huggingface
+langchain-text-splitters
+sentence-transformers

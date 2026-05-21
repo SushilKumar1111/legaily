@@ -20,13 +20,14 @@ def chat(message: str, history: list[dict] | None = None) -> str:
     if not message or not message.strip():
         return "Please enter a question."
 
-    api_key = os.getenv("COHERE_API_KEY")
+    from apps.config.settings import get_settings
+    api_key = get_settings().cohere_api_key
     if not api_key:
         return "Legal AI Assistant is not configured (missing COHERE_API_KEY)."
 
     try:
         co = cohere.ClientV2(api_key=api_key)
-        model = os.getenv("COHERE_CHAT_MODEL", "command-a-03-2025")
+        model = get_settings().cohere_chat_model
 
         messages = [{"role": "system", "content": LEGAL_SYSTEM_PROMPT}]
         if history:

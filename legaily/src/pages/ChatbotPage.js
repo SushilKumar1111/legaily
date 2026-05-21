@@ -1,7 +1,9 @@
 // pages/ChatbotPage.js
 import React, { useEffect, useState, useRef } from 'react';
 
-const CHAT_API = 'http://localhost:8000/api/chat/';
+import { API } from "../config/api";
+
+const CHAT_API = `${API.chat}/`;
 
 function parseInlineBold(text) {
   const parts = String(text).split(/(\*\*[^*]+\*\*)/g);
@@ -45,14 +47,44 @@ function renderFormattedOutput(content, type = 'raw') {
     ));
   }
 
-  // Fallback for raw text
+  const sectionHeadingRe = /^\*\*(\d+\.\s*.+?)\*\*$|^(\d+\.\s*(?:Quick Summary|Applicable Law|Legal Explanation|Essential Ingredients|Punishment|Legal Classification|Illustrative Example|Legal Authorities))\s*$/i;
   const lines = String(content).split('\n');
   return lines.map((line, idx) => {
     const key = `chatfmt-${idx}`;
     const trimmed = line.trim();
     if (!trimmed) return <div key={key} style={{ height: '0.55em' }} aria-hidden="true" />;
+
+    const headingMatch = trimmed.match(sectionHeadingRe);
+    if (headingMatch) {
+      const title = (headingMatch[1] || headingMatch[2] || trimmed).replace(/^\*\*|\*\*$/g, '');
+      return (
+        <div
+          key={key}
+          style={{
+            fontWeight: 800,
+            color: '#ff7a1a',
+            fontSize: '15px',
+            margin: idx > 0 ? '14px 0 6px' : '0 0 6px',
+            paddingBottom: '4px',
+            borderBottom: '1px solid #ffe8d6',
+          }}
+        >
+          {title}
+        </div>
+      );
+    }
+
+    const isBullet = /^-\s+/.test(trimmed);
     return (
-      <div key={key} style={{ margin: '0 0 6px 0' }}>
+      <div
+        key={key}
+        style={{
+          margin: '0 0 5px 0',
+          paddingLeft: isBullet ? '12px' : 0,
+          lineHeight: 1.55,
+          color: '#333',
+        }}
+      >
         {parseInlineBold(line)}
       </div>
     );
@@ -102,11 +134,15 @@ export default function ChatbotPage() {
 
     try {
       const history = messages.map((m) => ({ role: m.role, content: m.content }));
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 120000);
       const res = await fetch(CHAT_API, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: text, history, mode: 'detailed' }),
+        signal: controller.signal,
       });
+      clearTimeout(timeoutId);
       const data = await res.json().catch(() => ({}));
 
       if (!res.ok) {

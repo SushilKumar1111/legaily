@@ -19,7 +19,8 @@ The test tracks:
 
 import requests, re, time, json, sys
 
-API = "http://localhost:8000/api/chat/"
+import os
+API = os.getenv("DOC_AI_TEST_URL", "http://localhost:8000/api/chat/")
 
 # ── 100 IPC sections NOT present in the KB ───────────────────────────────────
 # Spread across every chapter of the IPC (1–511) to give full coverage.

@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from "react";
 import "./AdvDiary.css";
 
-const API_BASE = "http://localhost:5001/api/diary";
+import { API } from "../config/api";
+
+const API_BASE = API.diary;
 
 const AdvDiary = () => {
   const [form, setForm] = useState({

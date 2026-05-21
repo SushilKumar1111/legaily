@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import axios from "axios";
+import { API } from "../../../../config/api";
 
 const FileUpload = ({ onResult }) => {
   const [file, setFile] = useState(null);
@@ -23,7 +24,7 @@ const FileUpload = ({ onResult }) => {
     formData.append("action", action);
 
     try {
-      const response = await axios.post("http://localhost:8000/process/", formData, {
+      const response = await axios.post(`${API.docAIProcess}/`, formData, {
         headers: {
           "Content-Type": "multipart/form-data",
         },

@@ -127,13 +127,14 @@ def refine_legal_tone(text: str) -> str:
     """
     Uses Cohere to polish the drafting tone to be more formal and court-ready.
     """
-    api_key = os.getenv("COHERE_API_KEY")
+    from apps.config.settings import get_settings
+    api_key = get_settings().cohere_api_key
     if not api_key:
         return text + "\n\n(Note: Tone refinement skipped - COHERE_API_KEY not set)"
 
     try:
         co = cohere.ClientV2(api_key=api_key)
-        model = os.getenv("COHERE_CHAT_MODEL", "command-r-plus")
+        model = get_settings().cohere_chat_model
 
         prompt = f"""You are a professional Indian High Court lawyer. 
 Refine the following legal draft to ensure it has a strict, formal, and court-ready tone. 

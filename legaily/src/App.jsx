@@ -68,14 +68,8 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [authChecked, setAuthChecked] = useState(false);
 
+  // Always show login on fresh app open; restore session only after explicit login this visit
   useEffect(() => {
-    const token = localStorage.getItem("token");
-    const role = localStorage.getItem("role");
-    const username = localStorage.getItem("username");
-
-    if (token && role && username) {
-      setUser({ token, role, username });
-    }
     setAuthChecked(true);
   }, []);
 
@@ -115,6 +109,20 @@ export default function App() {
           <Route path="/login" element={<Login onLogin={handleLogin} />} />
           <Route path="/signup" element={<Signup />} />
           <Route path="/not-authorized" element={<NotAuthorized />} />
+          <Route
+            path="/"
+            element={
+              !authChecked ? (
+                <div style={{ display: "flex", justifyContent: "center", alignItems: "center", minHeight: "100vh", background: "#fff8f0" }}>
+                  <span style={{ color: "#ff8c00", fontSize: "18px" }}>Loading…</span>
+                </div>
+              ) : user ? (
+                <Home user={user} />
+              ) : (
+                <Navigate to="/login" replace />
+              )
+            }
+          />
           <Route path="/*" element={requireAuth(<Home user={user} />)} />
         </Routes>
       </Layout>

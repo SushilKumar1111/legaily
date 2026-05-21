@@ -1,7 +1,7 @@
 import axios from "axios";
+import { API } from "../../../../config/api";
 
-// FastAPI DocAI backend runs on port 8000 with `/api` prefix
-const BASE_URL = "http://localhost:8000/api";
+const BASE_URL = API.docAI;
 
 export const processFile = async (file, action) => {
   const formData = new FormData();
@@ -27,11 +27,17 @@ export const translateFile = async (file, targetLanguage) => {
   return response.data;
 };
 
-export const askSummaryQuestion = async (summaryText, question, history = []) => {
+export const askSummaryQuestion = async ({
+  question,
+  fullText = "",
+  summaryText = "",
+  history = [],
+}) => {
   const response = await axios.post(`${BASE_URL}/qa_summary/`, {
+    question,
+    full_text: fullText,
     summary_text: summaryText,
-    question: question,
-    history: history,
+    history,
   });
 
   return response.data;

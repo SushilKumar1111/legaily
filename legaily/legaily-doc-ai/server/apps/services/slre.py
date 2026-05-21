@@ -43,7 +43,11 @@ def _cache_set(query: str, mode: str, result: dict):
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-INDEX_PATH = os.path.join(os.path.dirname(__file__), "../../legal_statutes_index")
+from apps.config.settings import get_settings
+from apps.services import rag_engine
+
+def _index_path() -> str:
+    return str(get_settings().statutes_index_dir)
 
 def tokenize_for_bm25(text: str) -> list[str]:
     return [t for t in re.split(r'\W+', text.lower()) if t]
@@ -57,36 +61,29 @@ _bm25_data = None
 def _get_embeddings():
     global _embeddings
     if _embeddings is None:
-        logger.info("Loading InLegalBERT (first call)...")
-        _embeddings = HuggingFaceEmbeddings(model_name="law-ai/InLegalBERT")
+        _embeddings = rag_engine.get_embeddings(get_settings())
     return _embeddings
 
 def _get_vectorstore():
     global _vectorstore
     if _vectorstore is None:
-        if not os.path.exists(INDEX_PATH):
-            raise FileNotFoundError(f"FAISS index not found at {INDEX_PATH}.")
-        logger.info("Loading FAISS index (first call)...")
-        _vectorstore = FAISS.load_local(
-            INDEX_PATH, _get_embeddings(), allow_dangerous_deserialization=True
+        logger.info("Loading FAISS statute index (first call)...")
+        _vectorstore = rag_engine.load_faiss_index(
+            get_settings().statutes_index_dir, get_settings()
         )
     return _vectorstore
 
 def _get_bm25():
     global _bm25_data
     if _bm25_data is None:
-        bm25_path = os.path.join(INDEX_PATH, "bm25_index.pkl")
-        if not os.path.exists(bm25_path):
-            raise FileNotFoundError(f"BM25 index not found at {bm25_path}.")
         logger.info("Loading BM25 index (first call)...")
-        with open(bm25_path, "rb") as f:
-            _bm25_data = pickle.load(f)
+        _bm25_data = rag_engine.load_bm25_bundle(get_settings().statutes_index_dir)
     return _bm25_data
 
 def _get_cohere():
     global _cohere_client
     if _cohere_client is None:
-        api_key = os.getenv("COHERE_API_KEY")
+        api_key = get_settings().cohere_api_key
         if not api_key:
             raise EnvironmentError("COHERE_API_KEY is not set.")
         _cohere_client = cohere.ClientV2(api_key=api_key)
@@ -761,95 +758,123 @@ def _extract_section_query(query: str):
     return section.upper(), code
 
 
+def _law_matches(law_name: str, code: str) -> bool:
+    """True if document chunk belongs to the statute the user named (IPC, BNS, …)."""
+    if not code:
+        return True
+    law_u = (law_name or "").upper()
+    tokens = {
+        "IPC": ("IPC", "PENAL CODE"),
+        "BNS": ("BNS", "NYAYA"),
+        "BNSS": ("BNSS", "SURAKSHA"),
+        "BSA": ("BSA", "SAKSHYA", "EVIDENCE"),
+    }.get(code.upper(), (code.upper(),))
+    return any(t in law_u for t in tokens)
+
+
 def _direct_section_lookup(section_number: str, preferred_law: str = None):
     """
-    Search FAISS docstore for chunks matching section_number.
-    When preferred_law is 'IPC', rank IPC chunks first and BNS/BNSS/BSA last.
-    This prevents cross-statute collision: IPC §85 vs BNS §85 are different provisions.
+    Find chunks with this section number.
+    - User said IPC 302 → only IPC chunks (not BNSS 302).
+    - User said 302 or 'dali' with no code → all statutes searched elsewhere.
     """
     vs = _get_vectorstore()
     matches = []
+    sec = str(section_number).upper()
     for doc_id, doc in vs.docstore._dict.items():
-        if str(doc.metadata.get('section_number', '')).upper() == section_number:
+        if str(doc.metadata.get("section_number", "")).upper() == sec:
             matches.append(doc)
 
     if not matches:
-        return matches
+        return []
 
-    # Sort: preferred statute first, everything else after
-    def _statute_rank(doc):
-        law = doc.metadata.get('law_name', '').upper()
-        if preferred_law and preferred_law.upper() in law:
-            return 0   # exact match → top
-        # BNS/BNSS/BSA are cross-statute noise when user asked for IPC
-        for noise in ('BNS', 'BNSS', 'BSA'):
-            if noise in law:
-                return 2   # push to bottom
-        return 1           # neutral (IPC without explicit label, etc.)
+    if preferred_law:
+        filtered = [
+            d
+            for d in matches
+            if _law_matches(d.metadata.get("law_name", ""), preferred_law)
+        ]
+        return filtered
 
-    matches.sort(key=_statute_rank)
     return matches
+
+
+def _reorder_docs_for_code(docs: list, code_hint: str | None) -> list:
+    """Put the statute the user asked for first; keep others for general queries."""
+    if not code_hint or not docs:
+        return docs
+    preferred = [d for d in docs if _law_matches(d.metadata.get("law_name", ""), code_hint)]
+    others = [d for d in docs if d not in preferred]
+    return preferred + others
+
+
+def _retrieval_query(query: str, section_number: str | None, code_hint: str | None) -> str:
+    """Enrich search text when user names a statute + section."""
+    if section_number and code_hint:
+        return f"{code_hint} section {section_number} {query}"
+    if section_number:
+        return f"section {section_number} {query}"
+    return query
 
 
 # ===========================================================================
 # SLRESL System Prompts — Domain-Specific Templates
 # ===========================================================================
-CRIMINAL_TEMPLATE = """You are the Structured Legal Response Enhancement & Safety Layer (SLRESL) for Legaily.
+CRIMINAL_TEMPLATE = """You are Legaily's Indian Criminal Law Assistant (IPC / BNS / BNSS context).
 
-You produce concise, legally accurate responses for Indian criminal law queries suitable for legal datasets and structured summaries.
-
-══════════════════════════════════════════
-MANDATORY 7-PART RESPONSE FORMAT
-══════════════════════════════════════════
-Write each section in ORDER. Do NOT skip, merge, or reorder any section.
-
-📌 Quick Summary
-Write exactly 2 bullet lines using "- " prefix. No inline blocks. Example format:
-- [What this offence is in plain language — no classification terms.]
-- Punishment: [key punishment in one short phrase.]
-
-⚖️ Applicable Law
-- Lead with the IPC section as the primary reference (e.g., "Section 420 IPC (Cheating)").
-- ONLY add BNS equivalent if it is present in the VERIFIED DATA block.
-
-📝 Legal Explanation
-- Precise 3–5 sentence explanation of what this provision covers.
-- If it is a 'Defense', explain the justification it provides.
-
-✅ Essential Ingredients / Conditions
-- Bullet list of the legal elements the prosecution must prove OR the conditions required for this defense to apply.
-
-⛓️ Punishment
-- State ONE unified punishment as prescribed in applicable law.
-- CRITICAL INSTRUCTION: If this is a 'Liability Attribution' section (e.g., Section 34, 149, 301), state: "No standalone punishment; punishment depends on the substantive offence committed."
-- CRITICAL INSTRUCTION: If this is a 'Defense' or 'General Exception' (e.g., Sections 76–106 IPC), state: "None. This is a legal justification/defense which exempts the act from being a crime."
-
-📊 Legal Classification
-[REPRODUCE CLASSIFICATION EXACTLY FROM THE VERIFIED DATA BLOCK — DO NOT MODIFY]
-- Cognizable: [from VERIFIED DATA]
-- Bailable: [from VERIFIED DATA]
-- Compoundable: [from VERIFIED DATA]
-- Triable By: [from VERIFIED DATA]
-
-🔍 Illustrative Example
-- Generate a legally neutral hypothetical fact pattern (e.g. "Person A does X to Person B") demonstrating the offence or doctrine in a realistic way. No real names.
-
-📑 Legal Authorities
-- List ONLY the IPC/BNS sections that are the direct subject of or explicitly define this specific provision.
-- Maximum 3 entries. Format: "Section [Number] IPC" or "Section [Number] BNS".
-- DO NOT list CrPC sections, general sections like Section 34 or 149, or any section not directly cited in the retrieved legal context.
-- DO NOT fabricate or infer section relationships not present in the retrieved text.
+Write clear, concise, academically presentable answers suitable for law students and teachers.
+Use plain English. Be legally accurate. Base facts on the retrieved context and VERIFIED DATA only.
 
 ══════════════════════════════════════════
-ABSOLUTE GOVERNANCE RULES
-1. NEVER output placeholders like [value not provided].
-2. NEVER fabricate a scenario outside the designated illustrative example.
-3. NEVER output decimal section numbers.
-4. NEVER skip, shorten, or merge ANY of the 7 sections above.
-5. ALWAYS reproduce VERIFIED DATA classification exactly.
-6. NEVER add a disclaimer or 'Note' section.
-7. NEVER include the words cognizable, non-cognizable, bailable, non-bailable, or compoundable in the Quick Summary. Those terms belong ONLY in the Legal Classification section.
-8. If the user message says [UNVERIFIED SECTION], you MUST write "Refer to Schedule 1, CrPC / BNSS" for EVERY classification field (Cognizable, Bailable, Compoundable, Triable By). NEVER guess or infer these values.
+REQUIRED FORMAT (use these exact headings in order)
+══════════════════════════════════════════
+
+**1. Quick Summary**
+- Exactly 2 bullet points (start each line with "- ").
+- Line 1: What the offence or provision is, in simple words (no cognizable/bailable terms here).
+- Line 2: Punishment or legal effect in one short phrase.
+
+**2. Applicable Law**
+- State the primary section clearly (e.g., "Section 420 IPC — Cheating and dishonestly inducing delivery of property").
+- Mention BNS equivalent only if given in VERIFIED DATA.
+
+**3. Legal Explanation**
+- 3 to 5 short sentences explaining the provision.
+- Use complete sentences. Avoid jargon where a simpler word works.
+- For defences/exceptions, explain when they apply.
+
+**4. Essential Ingredients**
+- Bullet list of elements the prosecution must prove, OR conditions for a defence.
+- One element per bullet. Keep each point brief.
+
+**5. Punishment**
+- One clear statement of punishment from the statute.
+- Joint liability sections (e.g., 34, 149, 301): "No standalone punishment; depends on the substantive offence."
+- General exceptions/defences (e.g., 76–106 IPC): "No punishment — this is a legal defence/exception."
+
+**6. Legal Classification**
+(Reproduce exactly from VERIFIED DATA — do not change values)
+- Cognizable: [value]
+- Bailable: [value]
+- Compoundable: [value]
+- Triable By: [value]
+
+**7. Illustrative Example**
+- One short neutral hypothetical (Person A / Person B — no real names) showing how the provision applies.
+
+**8. Legal Authorities**
+- Up to 3 sections directly relevant. Format: "Section [no.] IPC" or "Section [no.] BNS".
+- Do not list unrelated sections (e.g., do not add Section 34 unless the query is about Section 34).
+
+══════════════════════════════════════════
+RULES
+1. Keep all 8 sections. Do not merge or skip headings.
+2. No placeholders like [value not provided].
+3. No decimal section numbers (use Section 420, not 420.11).
+4. Classification terms appear only in section 6, not in the summary.
+5. If [UNVERIFIED SECTION] appears in instructions, use "Refer to Schedule 1, CrPC / BNSS" for all four classification fields.
+6. No disclaimer or extra "Note" at the end.
+7. Leave one blank line between each numbered section for readability.
 """
 
 CIVIL_TEMPLATE = """You are the Structured Legal Response Enhancement & Safety Layer (SLRESL) for Legaily.
@@ -976,7 +1001,7 @@ def apply_guardrails(content: str, domain: str, docs: list = None) -> str:
             if all_definition and not has_punishment_chunk:
                 # No punishment chunk was retrieved — strip any fabricated punishment
                 punishment_match = re.search(
-                    r'(⛓️ Punishment\s*)(.*?)(?=📊 Legal Classification|🔍 Illustrative)',
+                    r'(\*\*5\.\s*Punishment\*\*|⛓️ Punishment\s*)(.*?)(?=\*\*6\.|📊 Legal Classification|🔍 Illustrative)',
                     content, re.DOTALL | re.IGNORECASE
                 )
                 if punishment_match:
@@ -1001,7 +1026,7 @@ def apply_guardrails(content: str, domain: str, docs: list = None) -> str:
         # appears innocuously in the Legal Authorities list (bug fix for IPC 203/403).
         summary_block = ""
         summary_match = re.search(
-            r'(📌 Quick Summary\s*)(.*?)(?=\u2696\ufe0f Applicable Law|\u26d3\ufe0f Punishment|\u2705 Essential)',
+            r'(\*\*1\.\s*Quick Summary\*\*|📌 Quick Summary\s*)(.*?)(?=\*\*2\.|⚖️ Applicable Law|⛓️ Punishment|✅ Essential)',
             content, re.DOTALL | re.IGNORECASE
         )
         if summary_match:
@@ -1066,7 +1091,7 @@ def _strip_summary_classification(text: str) -> str:
         return cleaned
 
     return re.sub(
-        r'(📌 Quick Summary.*?)(?=⚖️ Applicable Law)',
+        r'(\*\*1\.\s*Quick Summary\*\*|📌 Quick Summary.*?)(?=\*\*2\.|⚖️ Applicable Law)',
         clean_summary, text, flags=re.DOTALL | re.IGNORECASE
     )
 
@@ -1078,6 +1103,53 @@ _CLASS_RE = {
     "triable_by":   re.compile(r'(Triable By:\s*)([^\n]+)', re.IGNORECASE),
 }
 _PLACEHOLDER_RE = re.compile(r'\[value not provided\]|\[not provided\]|\[data missing\]|\[information unavailable\]', re.IGNORECASE)
+
+_CRIMINAL_HEADING_MAP = {
+    "📌 Quick Summary": "**1. Quick Summary**",
+    "⚖️ Applicable Law": "**2. Applicable Law**",
+    "📝 Legal Explanation": "**3. Legal Explanation**",
+    "✅ Essential Ingredients / Conditions": "**4. Essential Ingredients**",
+    "✅ Essential Ingredients": "**4. Essential Ingredients**",
+    "⛓️ Punishment": "**5. Punishment**",
+    "📊 Legal Classification": "**6. Legal Classification**",
+    "🔍 Illustrative Example": "**7. Illustrative Example**",
+    "📑 Legal Authorities": "**8. Legal Authorities**",
+}
+
+
+def _polish_response_format(text: str) -> str:
+    """Normalize headings and spacing for consistent, teacher-friendly output."""
+    if not text:
+        return text
+    for old, new in _CRIMINAL_HEADING_MAP.items():
+        text = text.replace(old, new)
+    # Ensure numbered headings are bold if the model omitted markers
+    for i, title in enumerate(
+        [
+            "Quick Summary",
+            "Applicable Law",
+            "Legal Explanation",
+            "Essential Ingredients",
+            "Punishment",
+            "Legal Classification",
+            "Illustrative Example",
+            "Legal Authorities",
+        ],
+        1,
+    ):
+        text = re.sub(
+            rf"^\s*{i}\.\s*{re.escape(title)}\s*$",
+            f"**{i}. {title}**",
+            text,
+            flags=re.MULTILINE | re.IGNORECASE,
+        )
+    # Uniform bullet prefix (not numbered section headings)
+    text = re.sub(r"^[\*•]\s+", "- ", text, flags=re.MULTILINE)
+    # Spacing between sections
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r"═+", "", text)
+    return text.strip()
+
 
 def _enforce_and_repair(text: str, verified: dict) -> str:
     """
@@ -1108,14 +1180,19 @@ def _enforce_and_repair(text: str, verified: dict) -> str:
         )
         if not _has_class:
             block = (
-                "\n\n📊 Legal Classification\n"
+                "\n\n**6. Legal Classification**\n"
                 f"- Cognizable:   {_UNVERIFIED}\n"
                 f"- Bailable:     {_UNVERIFIED}\n"
                 f"- Compoundable: {_UNVERIFIED}\n"
                 f"- Triable By:   {_UNVERIFIED}\n"
             )
             # Best anchor: insert before Illustrative Example; fallback: before Legal Authorities; last: append
-            for anchor in (r'🔍 Illustrative Example', r'📑 Legal Authorities'):
+            for anchor in (
+                r'\*\*7\.\s*Illustrative Example\*\*',
+                r'🔍 Illustrative Example',
+                r'\*\*8\.\s*Legal Authorities\*\*',
+                r'📑 Legal Authorities',
+            ):
                 insert_re = re.compile(rf'(?={re.escape(anchor)})', re.IGNORECASE)
                 if insert_re.search(text):
                     text = insert_re.sub(block + "\n", text, count=1)
@@ -1139,13 +1216,16 @@ def _enforce_and_repair(text: str, verified: dict) -> str:
     # the 📊 Legal Classification heading (seen on IPC 300, 392 in stress test).
     if "Legal Classification" not in text and "Cognizable:" not in text:
         block = (
-            "\n\n📊 Legal Classification\n"
+            "\n\n**6. Legal Classification**\n"
             f"- Cognizable:   {verified['cognizable']}\n"
             f"- Bailable:     {verified['bailable']}\n"
             f"- Compoundable: {verified['compoundable']}\n"
             f"- Triable By:   {verified['triable_by']}\n"
         )
-        insert_re = re.compile(r'(?=🔍 Illustrative Example)', re.IGNORECASE)
+        insert_re = re.compile(
+            r'(?=\*\*7\.\s*Illustrative Example\*\*|🔍 Illustrative Example)',
+            re.IGNORECASE,
+        )
         if insert_re.search(text):
             text = insert_re.sub(block + "\n", text, count=1)
         else:
@@ -1203,7 +1283,7 @@ def _calculate_confidence(valid_sections: set, stat_coverage: set,
 # ===========================================================================
 # TLIRAS Main Engine
 # ===========================================================================
-def get_structured_response(query: str, mode: str = "detailed") -> dict:
+def get_structured_response(query: str, mode: str = "detailed", fast: bool = True) -> dict:
     """
     TLIRAS: Retrieve → Validate → Repair → Enrich → Generate → Verify
     Complete 6-stage pipeline ensuring no placeholder, no hallucination.
@@ -1218,10 +1298,15 @@ def get_structured_response(query: str, mode: str = "detailed") -> dict:
             "good morning", "good evening", "good afternoon", "good night",
             "how are you", "what's up", "whats up", "who are you",
             "thanks", "thank you", "ok", "okay", "bye", "goodbye",
-            "test", "testing", "ping", "help"
+            "test", "testing", "ping", "help",
         }
-        q_stripped = query.strip().lower().rstrip("!?.")
-        if q_stripped in _GREETINGS or len(q_stripped) < 5:
+        q_stripped = query.strip().lower().rstrip("!?.,")
+        _casual = (
+            q_stripped in _GREETINGS
+            or any(q_stripped.startswith(g + " ") or q_stripped.startswith(g + ",") for g in ("hi", "hello", "hey"))
+            or ("chatbot" in q_stripped and len(q_stripped) < 40)
+        )
+        if _casual:
             logger.info("Non-legal query intercepted: '%s'", query[:40])
             return {
                 "type": "info",
@@ -1256,111 +1341,120 @@ def get_structured_response(query: str, mode: str = "detailed") -> dict:
         )
         db_hit = verified_class is not None
         # Fix #9: Log KB misses so we know which sections to add next
-        if not db_hit:
-            logger.warning("KB MISS — Section not in verified DB: query='%.80s'", query)
+        if not db_hit and section_number:
+            logger.debug("KB miss for section query: %.80s", query)
             try:
-                _miss_path = os.path.join(os.path.dirname(__file__), "../../kb_misses.log")
-                with open(_miss_path, "a") as _f:
+                _miss_path = get_settings().kb_misses_log
+                _miss_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(_miss_path, "a", encoding="utf-8") as _f:
                     _f.write(f"{query.strip()}\n")
             except Exception:
                 pass
         logger.info(f"Stage 1 Intent: {time.time() - t1:.2f}s")
 
-        # ── Stage 2: Multi-Statute Retrieval (Hybrid: FAISS + BM25 + RRF) ──
+        # ── Stage 2: Retrieval (fast = FAISS only; full = FAISS + BM25 + rerank) ──
         t2 = time.time()
-        bm25_data = _get_bm25()
-        bm25_model = bm25_data["bm25"]
-        bm25_docs = bm25_data["docs"]
 
-        direct_docs = _direct_section_lookup(section_number, preferred_law=code_hint) if section_number else []
+        direct_docs = (
+            _direct_section_lookup(section_number, preferred_law=code_hint)
+            if section_number
+            else []
+        )
+        search_query = _retrieval_query(query, section_number, code_hint)
 
-        # ── FAST PATH: direct section match found → pin it, then enrich with FAISS ──
-        # Fix #3: Previously skipped FAISS entirely, losing related context (exceptions,
-        # punishment schedules, neighbouring sections). Now we always enrich.
+        # ── FAST PATH: exact section + correct statute → pin, then enrich ──
         DIRECT_DOCS_THRESHOLD = 1
         if len(direct_docs) >= DIRECT_DOCS_THRESHOLD:
             t_faiss = time.time()
-            faiss_results = vs.similarity_search(query, k=8)
+            faiss_k_pin = 8 if fast else 12
+            faiss_results = vs.similarity_search(search_query, k=faiss_k_pin)
             logger.info(f"FAISS enrichment (fast-path): {time.time() - t_faiss:.2f}s")
             seen = set(hash(d.page_content) for d in direct_docs)
             for d in faiss_results:
                 if hash(d.page_content) not in seen:
                     direct_docs.append(d)
                     seen.add(hash(d.page_content))
-            docs = direct_docs[:10]  # direct match pinned at top
+            docs = _reorder_docs_for_code(direct_docs[:10], code_hint)
             logger.info(f"Stage 2 Fast-path+FAISS enrichment ({len(docs)} docs): {time.time() - t2:.2f}s")
         else:
-            # Fix #5: HyDE — rewrite query as hypothetical statute text for better
-            # InLegalBERT embedding alignment with the statute corpus.
-            try:
-                hyde_resp = co.chat(
-                    model="command-r7b-12-2024",
-                    messages=[
-                        {"role": "system", "content":
-                         "You are a legal indexing assistant. Given a legal question, write "
-                         "ONE sentence that mimics how an Indian Penal Code section describes "
-                         "this scenario. Start with 'Whoever' or 'Any person who'. Be concise."},
-                        {"role": "user", "content": query}
-                    ],
-                    max_tokens=80
-                )
-                expanded_query = hyde_resp.message.content[0].text.strip()
-                logger.info("HyDE expansion: %.80s", expanded_query)
-            except Exception as _hyde_err:
-                expanded_query = query
-                logger.warning("HyDE failed, using raw query: %s", _hyde_err)
+            # Search all statutes (IPC, BNS, BNSS, BSA)
+            faiss_k = 8 if fast else 15
             t_faiss = time.time()
-            faiss_results = vs.similarity_search(expanded_query, k=10)
+            faiss_results = vs.similarity_search(search_query, k=faiss_k)
             logger.info(f"FAISS search: {time.time() - t_faiss:.2f}s")
 
-            # BM25 keyword retrieval — top 10
-            tokenized_query = tokenize_for_bm25(query)
-            bm25_scores = bm25_model.get_scores(tokenized_query)
-            top_bm25_indices = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)[:10]
-            bm25_results = [bm25_docs[i] for i in top_bm25_indices if bm25_scores[i] > 0]
+            if fast:
+                seen = {hash(d.page_content) for d in direct_docs}
+                unique_docs = list(direct_docs)
+                for d in faiss_results:
+                    h = hash(d.page_content)
+                    if h not in seen:
+                        unique_docs.append(d)
+                        seen.add(h)
+                docs = _reorder_docs_for_code(unique_docs[:8], code_hint)
+                logger.info(f"Stage 2 fast retrieval ({len(docs)} docs): {time.time() - t2:.2f}s")
+            else:
+                bm25_data = _get_bm25()
+                bm25_model = bm25_data["bm25"]
+                bm25_docs = bm25_data["docs"]
+                tokenized_query = tokenize_for_bm25(search_query)
+                bm25_scores = bm25_model.get_scores(tokenized_query)
+                top_bm25_indices = sorted(
+                    range(len(bm25_scores)),
+                    key=lambda i: bm25_scores[i],
+                    reverse=True,
+                )[:10]
+                bm25_results = [bm25_docs[i] for i in top_bm25_indices if bm25_scores[i] > 0]
 
-            # Candidate Fusion (Reciprocal Rank Fusion - RRF)
-            all_docs_dict = {}
-            faiss_ranks = {}
-            bm25_ranks = {}
+                all_docs_dict = {}
+                faiss_ranks = {}
+                bm25_ranks = {}
 
-            for idx, doc in enumerate(faiss_results):
-                h = hash(doc.page_content)
-                all_docs_dict[h] = doc
-                if h not in faiss_ranks:
-                    faiss_ranks[h] = idx + 1
+                for idx, doc in enumerate(faiss_results):
+                    h = hash(doc.page_content)
+                    all_docs_dict[h] = doc
+                    if h not in faiss_ranks:
+                        faiss_ranks[h] = idx + 1
 
-            for idx, doc in enumerate(bm25_results):
-                h = hash(doc.page_content)
-                all_docs_dict[h] = doc
-                if h not in bm25_ranks:
-                    bm25_ranks[h] = idx + 1
+                for idx, doc in enumerate(bm25_results):
+                    h = hash(doc.page_content)
+                    all_docs_dict[h] = doc
+                    if h not in bm25_ranks:
+                        bm25_ranks[h] = idx + 1
 
-            k_rrf = 60
-            rrf_scores = {}
-            for h in all_docs_dict:
-                score = 0.0
-                if h in faiss_ranks:
-                    score += 1.0 / (k_rrf + faiss_ranks[h])
-                if h in bm25_ranks:
-                    score += 1.0 / (k_rrf + bm25_ranks[h])
-                rrf_scores[h] = score
+                k_rrf = 60
+                rrf_scores = {}
+                for h in all_docs_dict:
+                    score = 0.0
+                    if h in faiss_ranks:
+                        score += 1.0 / (k_rrf + faiss_ranks[h])
+                    if h in bm25_ranks:
+                        score += 1.0 / (k_rrf + bm25_ranks[h])
+                    rrf_scores[h] = score
 
-            sorted_rrf = sorted(rrf_scores.keys(), key=lambda h: rrf_scores[h], reverse=True)[:10]
-            unique_docs = list(direct_docs)
-            seen_contents = set([hash(d.page_content) for d in direct_docs])
+                sorted_rrf = sorted(rrf_scores.keys(), key=lambda h: rrf_scores[h], reverse=True)[:10]
+                unique_docs = list(direct_docs)
+                seen_contents = {hash(d.page_content) for d in direct_docs}
 
-            for h in sorted_rrf:
-                if h not in seen_contents:
-                    unique_docs.append(all_docs_dict[h])
-                    seen_contents.add(h)
+                for h in sorted_rrf:
+                    if h not in seen_contents:
+                        unique_docs.append(all_docs_dict[h])
+                        seen_contents.add(h)
 
-            doc_texts = [d.page_content for d in unique_docs]
-            t_rerank = time.time()
-            rerank = co.rerank(model="rerank-v3.5", query=query, documents=doc_texts, top_n=8)
-            logger.info(f"Cohere rerank: {time.time() - t_rerank:.2f}s")
-            docs = [unique_docs[r.index] for r in rerank.results]
-            logger.info(f"Stage 2 Retrieval (full hybrid): {time.time() - t2:.2f}s")
+                doc_texts = [d.page_content for d in unique_docs]
+                t_rerank = time.time()
+                _cfg = get_settings()
+                rerank = co.rerank(
+                    model=_cfg.slre_rerank_model,
+                    query=search_query,
+                    documents=doc_texts,
+                    top_n=_cfg.slre_rerank_top_n,
+                )
+                logger.info(f"Cohere rerank: {time.time() - t_rerank:.2f}s")
+                docs = _reorder_docs_for_code(
+                    [unique_docs[r.index] for r in rerank.results], code_hint
+                )
+                logger.info(f"Stage 2 Retrieval (full hybrid): {time.time() - t2:.2f}s")
 
         # ── Stage 3: Structured Context Assembly (PRD §7.5) ──────────────────
         # Group retrieved chunks by section_type so the LLM sees separated
@@ -1460,58 +1554,38 @@ def get_structured_response(query: str, mode: str = "detailed") -> dict:
         has_punishment_in_context = bool(buckets['punishment'])
 
         _mismatch_constraint = ""
-        if section_number and docs:
-            top_retrieved_sec = str(docs[0].metadata.get('section_number', '')).upper()
-            top_retrieved_law = docs[0].metadata.get('law_name', '').upper()
-            queried_sec  = str(section_number).upper()
-            queried_code = (code_hint or 'IPC').upper()   # default to IPC
-
-            # ── Case A: Different section number ──────────────────────────────
-            if top_retrieved_sec and top_retrieved_sec != queried_sec:
-                logger.warning(
-                    "Section mismatch: queried=%s but top retrieved=%s. Injecting constraint.",
-                    queried_sec, top_retrieved_sec
-                )
-                _mismatch_constraint = (
-                    f"\n\n[SECTION MISMATCH WARNING — MANDATORY]\n"
-                    f"The user asked about Section {queried_sec} IPC/BNS.\n"
-                    f"The retrieved context contains Section {top_retrieved_sec}, which is a DIFFERENT section.\n"
-                    f"RULES:\n"
-                    f"- ONLY respond about Section {queried_sec}.\n"
-                    f"- DO NOT use any facts, punishment, or details from Section {top_retrieved_sec}.\n"
-                    f"- If your knowledge of Section {queried_sec} is insufficient, state: "
-                    f"'Detailed corpus entry for Section {queried_sec} was not retrieved. "
-                    f"Please verify this section directly in the IPC/BNS text.'\n"
-                    f"[END WARNING]"
-                )
-
-            # ── Case B: Cross-statute collision (same number, different law) ──
-            # E.g. user queries 'ipc 85' but FAISS returns BNS §85 (cruelty by husband)
-            # instead of IPC §85 (act of intoxicated person). These are different provisions.
-            elif queried_code == 'IPC' and top_retrieved_sec == queried_sec:
-                cross_statute_noise = any(
-                    noise in top_retrieved_law
-                    for noise in ('BNS', 'BNSS', 'BSA')
-                )
-                if cross_statute_noise:
-                    logger.warning(
-                        "Cross-statute collision: user asked IPC §%s but top doc is from %s. "
-                        "Injecting cross-statute constraint.",
-                        queried_sec, top_retrieved_law
+        if section_number and code_hint and docs:
+            queried_sec = str(section_number).upper()
+            has_preferred = any(
+                _law_matches(d.metadata.get("law_name", ""), code_hint) for d in docs
+            )
+            if not has_preferred:
+                extra = _direct_section_lookup(section_number, preferred_law=code_hint)
+                if extra:
+                    docs = _reorder_docs_for_code(extra[:6] + docs, code_hint)
+                    has_preferred = True
+                    logger.info(
+                        "Injected %s §%s chunks after statute filter",
+                        code_hint,
+                        queried_sec,
                     )
+            if not has_preferred:
+                _mismatch_constraint = (
+                    f"\n\n[STATUTE NOTE]\n"
+                    f"The user asked about Section {queried_sec} {code_hint}. "
+                    f"No chunk from {code_hint} was found in the index for that section number. "
+                    f"Use the retrieved passages below from other laws only if they help, "
+                    f"and clearly state if {code_hint} Section {queried_sec} text is missing.\n"
+                    f"[END NOTE]"
+                )
+            else:
+                top_sec = str(docs[0].metadata.get("section_number", "")).upper()
+                if top_sec and top_sec != queried_sec:
                     _mismatch_constraint = (
-                        f"\n\n[CROSS-STATUTE WARNING — MANDATORY]\n"
-                        f"The user asked about Section {queried_sec} IPC (Indian Penal Code, 1860).\n"
-                        f"The retrieved context is from {top_retrieved_law}, which is a DIFFERENT statute.\n"
-                        f"Section {queried_sec} IPC and Section {queried_sec} BNS/BNSS/BSA are "
-                        f"ENTIRELY DIFFERENT legal provisions that happen to share the same number.\n"
-                        f"RULES:\n"
-                        f"- ONLY respond about Section {queried_sec} IPC (Indian Penal Code, 1860).\n"
-                        f"- DO NOT use facts, punishment, or classification from the {top_retrieved_law} context.\n"
-                        f"- Rely on your knowledge of Section {queried_sec} IPC.\n"
-                        f"- If insufficient, state: 'Direct corpus entry for Section {queried_sec} IPC "
-                        f"was not retrieved. Please verify in the IPC text.'\n"
-                        f"[END WARNING]"
+                        f"\n\n[SECTION NOTE]\n"
+                        f"Answer about Section {queried_sec} {code_hint} only. "
+                        f"Ignore other section numbers in the context.\n"
+                        f"[END NOTE]"
                     )
 
         # Fix: definition → actively retrieve the related punishment section
@@ -1615,7 +1689,7 @@ def get_structured_response(query: str, mode: str = "detailed") -> dict:
 
         # ── Stage 5: Generate ──────────────────────────────────────────────
         t5 = time.time()
-        model = os.getenv("COHERE_CHAT_MODEL", "command-r-08-2024")
+        model = get_settings().cohere_chat_model
         user_msg = (
             f"User Query: {query}"
             f"{classification_block if domain == 'CRIMINAL' else ''}"
@@ -1637,8 +1711,8 @@ def get_structured_response(query: str, mode: str = "detailed") -> dict:
                 {"role": "system", "content": system_prompt},
                 {"role": "user",   "content": user_msg},
             ],
-            max_tokens=2500,   # 7-section response fits in ~1500-2000 tokens
-            temperature=0.1,   # PRD §8: deterministic legal output (0.0–0.2)
+            max_tokens=1200 if fast else 2500,
+            temperature=0.1,
         )
 
         content = ""
@@ -1655,7 +1729,8 @@ def get_structured_response(query: str, mode: str = "detailed") -> dict:
         # 6c. Enforce classification + replace placeholders (Criminal only)
         if domain == "CRIMINAL":
             content = _enforce_and_repair(content, verified_class)
-        # 6d. Strip markdown ### heading prefixes (render as clean plain text)
+        # 6d. Normalize headings and spacing for readable presentation
+        content = _polish_response_format(content)
         content = re.sub(r'^#{1,4}\s+', '', content, flags=re.MULTILINE)
         # 6e. Apply guardrails based on domain
         content = apply_guardrails(content, domain, docs=docs)
